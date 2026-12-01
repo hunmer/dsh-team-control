@@ -265,39 +265,23 @@ function canDeliverTo(ctx, sender) {
 }
 
 /**
- * 把一条文本消息投进某个 agent 会话（成员与 Lead 一视同仁）。
+ * 这个失败是否表示「工具在当前 harness 下不可直接调用」（run_code / PTC 模式）。
  *
- * - 高版本 DSH 提供原生 `send_message` 工具：走工具层调用，接收方由宿主 `resolveName` 解析
- *   （传 sessionId 时它会被原样当作会话 id），消息来源标记、空闲唤醒、后续语义变化都交给宿主；
- * - 低版本没有该工具：保持原来的 `subagents.sendMessage(sender, sessionId, content, { signal })`。
- *
- * `sender` 必须是精确的活跃 Agent（两代实现都这么要求），调用方负责从 `agents` 注册表或缓存的
- * Lead 句柄里取。
+ * 不能只看 `tools.get()`：它查的是可见性，而 PTC 只改可执行性。顶层批次会被执行器以
+ * `ToolNotFoundError`（`info.code === 'UNKNOWN_TOOL'`，文案含 `only run_code is callable directly`）
+ * 拒绝，并且以 `{ isError: true }` 返回、不抛异常。判定依据放在错误本身，命中才回退服务通道。
  */
-async function sendAgentMessage(ctx, sender, targetSessionId, text, opts = {}) {
-  const native = nativeSendTools(ctx, sender);
-  if (native) {
-    const callId = `team-send-${randomUUID()}`;
-    const batch = await native.tools.execute({
-      calls: [{
-        type: 'tool-call',
-        id: callId,
-        name: native.name,
-        arguments: JSON.stringify({ agent: String(targetSessionId), message: String(text) }),
-      }],
-      signal: opts.signal || AbortSignal.timeout(60000),
-      agent: sender,
-    });
-    const results = Array.isArray(batch?.results) ? batch.results : [];
-    const result = (results.find((r) => r && r.callId === callId) || results[0])?.result;
-    if (!result) throw new Error('send_message 工具没有返回执行结果');
-    if (result.isError) {
-      const failure = result.error || {};
-      throw new Error(`send_message 工具投递失败：${failure.message || failure.code || '未知错误'}`);
-    }
-    const messageId = result.value && result.value.messageId;
-    return { via: 'tool', messageId: messageId != null ? String(messageId) : undefined };
-  }
+function uncallableToolFailure(error) {
+  const detail = (error && error.error) || error || {};
+  const info = detail.info || {};
+  const code = info.code || detail.code || error?.code;
+  if (code === 'UNKNOWN_TOOL') return true;
+  const message = typeof detail === 'string' ? detail : String(detail.message || error?.message || '');
+  return /unknown tool|callable directly/i.test(message);
+}
+
+/** 服务通道：`subagents.sendMessage`（两代宿主都保留），也用于原生工具不可直接调用时的回退。 */
+async function sendByService(ctx, sender, targetSessionId, text, opts = {}) {
   const subs = subagentsOf(ctx);
   if (!subs || typeof subs.sendMessage !== 'function') throw new Error('subagents 服务不可用，无法投递消息');
   const messageId = await subs.sendMessage(
@@ -307,6 +291,51 @@ async function sendAgentMessage(ctx, sender, targetSessionId, text, opts = {}) {
     opts.signal ? { signal: opts.signal } : {},
   );
   return { via: 'service', messageId: messageId != null ? String(messageId) : undefined };
+}
+
+/**
+ * 把一条文本消息投进某个 agent 会话（成员与 Lead 一视同仁）。
+ *
+ * - 高版本 DSH 提供原生 `send_message` 工具：走工具层调用，接收方由宿主 `resolveName` 解析
+ *   （传 sessionId 时它会被原样当作会话 id），消息来源标记、空闲唤醒、后续语义变化都交给宿主；
+ *   若工具可见但不可直接调用（PTC / run_code preset），回退服务通道；
+ * - 低版本没有该工具：保持原来的 `subagents.sendMessage(sender, sessionId, content, { signal })`。
+ *
+ * `sender` 必须是精确的活跃 Agent（两代实现都这么要求），调用方负责从 `agents` 注册表或缓存的
+ * Lead 句柄里取。
+ */
+async function sendAgentMessage(ctx, sender, targetSessionId, text, opts = {}) {
+  const native = nativeSendTools(ctx, sender);
+  if (native) {
+    const callId = `team-send-${randomUUID()}`;
+    let result;
+    try {
+      const batch = await native.tools.execute({
+        calls: [{
+          type: 'tool-call',
+          id: callId,
+          name: native.name,
+          arguments: JSON.stringify({ agent: String(targetSessionId), message: String(text) }),
+        }],
+        signal: opts.signal || AbortSignal.timeout(60000),
+        agent: sender,
+      });
+      const results = Array.isArray(batch?.results) ? batch.results : [];
+      result = (results.find((r) => r && r.callId === callId) || results[0])?.result;
+    } catch (err) {
+      if (!uncallableToolFailure(err)) throw err;
+      return sendByService(ctx, sender, targetSessionId, text, opts);
+    }
+    if (!result) throw new Error('send_message 工具没有返回执行结果');
+    if (result.isError) {
+      if (uncallableToolFailure(result)) return sendByService(ctx, sender, targetSessionId, text, opts);
+      const failure = result.error || {};
+      throw new Error(`send_message 工具投递失败：${failure.message || failure.code || '未知错误'}`);
+    }
+    const messageId = result.value && result.value.messageId;
+    return { via: 'tool', messageId: messageId != null ? String(messageId) : undefined };
+  }
+  return sendByService(ctx, sender, targetSessionId, text, opts);
 }
 
 /** `sessions` / `workspaceChanges`：读成员自己会话里的交付文件（都是可选依赖）。 */

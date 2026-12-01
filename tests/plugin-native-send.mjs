@@ -20,6 +20,8 @@ const mkFakeCtx = () => {
     calls: [],
     /** 每次 execute 的返回：默认成功，isError 时模拟工具失败。 */
     fail: null,
+    /** PTC / run_code preset：工具可见，但顶层批次被执行器以 UNKNOWN_TOOL 拒绝。 */
+    ptc: false,
     get(name, scope) {
       if (name !== native.toolName || !native.enabled) return undefined;
       return { name, scope, description: 'native send_message', execute: async () => ({}) };
@@ -27,6 +29,21 @@ const mkFakeCtx = () => {
     async execute(input) {
       native.calls.push(input);
       const call = input.calls[0];
+      if (native.ptc) {
+        return {
+          results: [{
+            callId: call.id,
+            result: {
+              isError: true,
+              error: {
+                message: 'unknown tool "send_message": only `run_code` is callable directly — call `send_message` from inside a `run_code` program instead',
+                info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
+              },
+              content: [],
+            },
+          }],
+        };
+      }
       if (native.fail) {
         return { results: [{ callId: call.id, result: { isError: true, error: { message: native.fail }, content: [] } }] };
       }
@@ -103,6 +120,7 @@ const main = async () => {
     assert.deepEqual(broken.delivered, [], '失败不计入 delivered');
     assert.equal(broken.failed?.[0]?.target, 'alice', '失败记在 failed 上');
     assert.match(String(broken.failed[0].error), /成员会话不可写/, '错误正文透传');
+    assert.equal(fake.agents.messages.length, 1, '普通失败不回退服务通道，避免重复投递');
 
     // ④ 宿主若把工具名写成连字符 `send-message`：同样认，按真实名字调用
     fake.native.fail = null;
@@ -121,7 +139,20 @@ const main = async () => {
     assert.deepEqual(fallback.delivered, ['alice'], '没有 tools.execute 时回退服务层');
     assert.equal(fake.agents.messages.length, before + 1, '回退确实走 subagents.sendMessage');
 
-    console.log('PASS plugin-native-send — 高版本走原生 send_message，低版本保留 subagents.sendMessage');
+    // ⑥ PTC（run_code）preset：工具可见，但顶层调用被 UNKNOWN_TOOL 拒绝 → 必须回退服务通道
+    fake.ctx.tools.execute = (input) => fake.native.execute(input);
+    fake.ctx.tools.get = (name, scope) => tools.get(name) || fake.native.get(name, scope);
+    fake.native.enabled = true;
+    fake.native.ptc = true;
+    const beforePtc = fake.agents.messages.length;
+    const ptc = await send.execute({ teamId: team.id, to: 'alice', message: 'PTC 消息' }, lead);
+    assert.deepEqual(ptc.delivered, ['alice'], 'PTC 下仍能投递');
+    assert.equal(ptc.failed, undefined, 'PTC 下不应记失败');
+    assert.equal(fake.agents.messages.length, beforePtc + 1, 'PTC 下回退走 subagents.sendMessage');
+    assert.equal(fake.agents.messages.at(-1).targetId, SID, '回退的收件人仍是成员会话 id');
+    assert.equal(fake.agents.messages.at(-1).content[0].text, 'PTC 消息', '回退的消息体正确');
+
+    console.log('PASS plugin-native-send — 高版本走原生 send_message，PTC 下回退服务通道，低版本保留 subagents.sendMessage');
   } finally {
     await sidecar.close();
     tmp.cleanup();

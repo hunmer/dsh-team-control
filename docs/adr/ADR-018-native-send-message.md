@@ -1,8 +1,8 @@
 # ADR-018：有原生 `send_message` 工具时优先走工具层
 
-- 状态：已接受
+- 状态：已接受（2026-12-01 修订：PTC 下按错误回退服务通道）
 - 日期：2026-11-18
-- 关联：`dsh-plugin/index.js`（`sendAgentMessage` / `canDeliverTo` / `nativeSendTools`）/ `tests/plugin-native-send.mjs` / `docs/CONTRACT.md`
+- 关联：`dsh-plugin/index.js`（`sendAgentMessage` / `canDeliverTo` / `nativeSendTools` / `uncallableToolFailure`）/ `tests/plugin-native-send.mjs` / `docs/CONTRACT.md` / issue #4
 
 ## 背景
 
@@ -21,6 +21,10 @@ DSH 0.2.2 起把「给另一个 agent 发消息」收敛成**宿主工具** `sen
   - **高版本**：`nativeSendTools()` 探测到原生 `send_message` 工具时，用
     `ctx.tools.execute({ calls: [{ type:'tool-call', id, name:'send_message', arguments }], signal, agent: sender })`
     调工具层，取 `results[0].result`：`isError` 为真则抛错，否则返回 `value.messageId`。
+  - **PTC / `run_code` preset**：工具仍可见（`tools.get` 查的是可见性），但顶层批次会被 PTC 执行器以
+    `ToolNotFoundError`（`info.code === 'UNKNOWN_TOOL'`，文案含 `only run_code is callable directly`）拒绝，
+    且以 `isError` 返回而不抛异常。这类「不可直接调用」的失败发生在投递之前，命中
+    （`uncallableToolFailure()`）时回退 `subagents.sendMessage`；其它 `isError` 仍照旧抛错。
   - **低版本**：没有该工具（或没有 `tools.execute`）时保留原来的 `subagents.sendMessage(...)`。
 - 探测带发送者作用域：`ctx.tools.get('send_message', sender)`。工具名以宿主实际注册的为准：先试下划线
   `send_message`，再试连字符别名 `send-message`，调用时用命中的那个名字。工具可能注册在 agent preset 的 scope 里，
@@ -37,6 +41,13 @@ DSH 0.2.2 起把「给另一个 agent 发消息」收敛成**宿主工具** `sen
 
 - 走工具层比直调服务多一层 schema 校验与结果包装，性能差别可忽略；换来的是宿主后续改动自动继承。
 - 工具失败（`isError`）会作为异常抛出，`dsh_team_send` 记进 `failed[]`、泵保持 queued 重试——**不会**因为
-  原生路径失败而静默降级去重发一次（可能造成重复投递）。
+  原生路径失败而静默降级去重发一次（可能造成重复投递）。例外只有「不可直接调用」（`UNKNOWN_TOOL`）：
+  该错误在进入工具执行前就返回，没有发生过投递，回退服务通道不会重复。
 - 低版本行为完全不变，`inject = ['tools']` 保证 `ctx.tools` 存在；测试用的假 ctx 只有 `register`/`get`、
   没有 `execute`，因此天然走回退分支，既有 33 个脚本无需改动。
+
+## 修订记录
+
+- 2026-12-01：issue #4。PTC（`run_code`）会话下 `tools.get('send_message')` 命中但执行器拒绝顶层调用，
+  原来的 `isError` 直接抛错让派发、审批转发、中断通知、回信、`dsh_team_send` 全部失效；
+  改为按错误判定不可直接调用时回退 `subagents.sendMessage`（`tests/plugin-native-send.mjs` 用例⑥）。
