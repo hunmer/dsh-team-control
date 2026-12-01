@@ -2,6 +2,12 @@
 
 > 只记录索引/文档的生成与更新，不记录产品 Changelog。倒序，最多 5 条。
 
+## 2026-12-01 · v0.3.2 PTC 下 send_message 回退服务通道（issue #4）
+
+- `sendAgentMessage()` 新增按错误判定的 PTC 回退：`tools.get('send_message')` 只反映可见性，PTC（`run_code`）执行器会以 `UNKNOWN_TOOL` 拒绝顶层批次；命中 `uncallableToolFailure()` 时改走 `subagents.sendMessage`，其它 `isError` 仍透传（不重复投递）。派发、审批转发、中断通知、回信、`dsh_team_send` 五处一并恢复。
+- 文档同步：`docs/adr/ADR-018` 修订记录、`docs/CONTRACT.md` 与两处索引；`tests/plugin-native-send.mjs` 新增 PTC 用例与「普通失败不回退」断言。
+- 三个包（cli / plugin / ui）统一升 0.3.2；plugin 对 cli 的依赖改 `^0.3.2`。
+
 ## 2026-11-26 · v0.3.1 成员报告完成自动打勾 todo / 规划会话绑定放宽与启动自检 / 看板两处修复
 
 - `agentReport` 报 `done` 后自动把该任务下未打勾的 todo 统一置 `done` 并发 `task.todo` 事件（复用 `setTaskTodos`，保留 `started_at`/`done_at`；`failed`/`blocked` 不动清单）。`docs/CONTRACT.md` §3.8 同步；`tests/todo-plan.mjs` 加两条断言。
