@@ -138,13 +138,38 @@ function spawnSidecar(s) {
   return state;
 }
 
+/** home 下是否已有 sidecar 进程存活：自家 spawn 的 child，或 run/sidecar.json 记录的 pid。 */
+function sidecarPidAlive(s) {
+  const child = s.spawned?.child;
+  if (child && child.exitCode === null && child.signalCode === null) return true;
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(s.home, 'run', 'sidecar.json'), 'utf8'));
+    const pid = Number(rec?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  } catch { return false; }
+}
+
 async function ensureSidecar(s) {
   if (!s.token) s.token = tryReadToken(s.home);
   if (await isUp(s.baseUrl)) return s;
   if (!s.autoStart) {
     throw new Error(`dsh-team sidecar 不可达：${s.baseUrl}。请先运行：node "${s.entry}" up --port ${s.port} --data "${s.home}"，或在插件 config 里设 autoStart: true。`);
   }
-  if (!s.starting) {
+  // sidecar 忙时 /api/health 可能 >1.5s 无响应（同步写大 DB / 广播事件），不能据此判定它已死。
+  // 已有 sidecar 进程存活时先等它恢复，绝不再 spawn 第二个实例：重复实例会在 listen 阶段
+  // EADDRINUSE 退出，但若先构造 core 就会执行 recoverAll 把在途成员标成 interrupted，
+  // 表现为「自动调度被 sidecar 重启拦住」。修复后的 sidecar 也保证占端口成功后才 recover。
+  if (!s.starting && sidecarPidAlive(s)) {
+    s.starting = (async () => {
+      const deadline = Date.now() + Math.min(s.startTimeoutMs, 10000);
+      while (Date.now() < deadline) {
+        if (await isUp(s.baseUrl)) return;
+        await sleep(150);
+      }
+      throw new Error(`dsh-team sidecar 进程存活但 ${s.baseUrl} 无响应（可能在处理长任务）；为避免重复实例污染 team.db 未重新拉起，请稍后重试或手动 down/up。`);
+    })().finally(() => { s.starting = null; });
+  } else if (!s.starting) {
     s.starting = (async () => {
       const spawned = spawnSidecar(s);
       s.spawned = spawned;

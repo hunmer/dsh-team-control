@@ -29,6 +29,7 @@
   <home>/run/sidecar.json   # {pid,port,url,startedAt}
   <home>/memory/objects/<memoryId>.json  # 显式记忆（一条一个文件，只存事实；归属在 memory_link 表）
   ```
+- 单实例约束：同一个 `<home>` 只允许一个 sidecar 进程。`up` 先独占端口（同端口 → `EADDRINUSE` 退出），再检查 `<home>/run/sidecar.json` 指向的 pid（pid 仍存活且不是自己 → `E_ALREADY_RUNNING` 退出，不构造 core）；**只有成功独占后才执行 `recoverAll()`**——否则重复实例会在退出前把活实例的 running 成员标成 `interrupted`、任务回退 `ready`（表现为「自动调度被 sidecar 重启拦住」）。`run/sidecar.json` 只在 pid 归属本进程时才删除。
 - 启动横幅：**stdout 第一行必须是单行 JSON**，供测试/CLI 解析：
   ```json
   {"event":"ready","url":"http://127.0.0.1:4317","port":4317,"pid":1234,

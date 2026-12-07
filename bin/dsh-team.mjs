@@ -86,10 +86,26 @@ function fmtEvent(e) {
   return `#${String(e.seq).padEnd(4)} ${e.ts} ${pad(e.phase, 9)} ${pad(e.action, 14)} ${pad(e.target ?? '-', 24)} ${pad(e.result ?? '-', 16)} ${e.next ?? ''}`;
 }
 
+function readRun(home) {
+  try { return JSON.parse(fs.readFileSync(path.join(home, 'run', 'sidecar.json'), 'utf8')); } catch { return null; }
+}
+
+function pidAlive(pid) {
+  try { process.kill(Number(pid), 0); return true; } catch { return false; }
+}
+
 async function cmdUp(opts) {
   const { startServer } = await import('../src/server.mjs');
   const home = homeDir(opts);
   const port = opts.port === undefined ? Number(process.env.DSH_TEAM_PORT || 4317) : Number(opts.port);
+  // 幂等：同一 home 已有活实例且端口一致时直接成功返回，不再启动第二个进程。
+  // 插件在 /api/health 1.5s 超时（sidecar 忙）时会误判并 spawn `up`；这里返回 0 让插件
+  // 继续等原实例恢复，而不是拿一个假失败去干扰调度。
+  const existing = readRun(home);
+  if (existing && Number(existing.pid) !== process.pid && pidAlive(existing.pid) && Number(existing.port) === port) {
+    process.stdout.write(JSON.stringify({ event: 'already-running', url: existing.url, port: existing.port, pid: existing.pid, dataDir: home }) + '\n');
+    return;
+  }
   const s = await startServer({ home, port: Number.isFinite(port) ? port : 4317 });
   process.stdout.write(JSON.stringify({
     event: 'ready', url: s.url, port: s.port, pid: process.pid, dataDir: home,

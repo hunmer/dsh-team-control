@@ -254,6 +254,16 @@ export function createRoutes(core) {
   ];
 }
 
+/** home 下已有活 sidecar 时返回其 pid（run/sidecar.json 指向仍存活的其他进程），否则 null。 */
+function readAliveSidecarPid(home) {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(home, 'run', 'sidecar.json'), 'utf8'));
+    const pid = Number(rec?.pid);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
+    try { process.kill(pid, 0); return pid; } catch { return null; }
+  } catch { return null; }
+}
+
 export async function startServer({ home, port = 4317, host = '127.0.0.1', log = null } = {}) {
   const token = ensureToken(home);
   const logs = [];
@@ -262,8 +272,12 @@ export async function startServer({ home, port = 4317, host = '127.0.0.1', log =
     if (logs.length > 500) logs.shift();
     try { process.stdout.write(JSON.stringify(redactor.obj({ ts: nowIso(), ...entry })) + '\n'); } catch { /* ignore */ }
   });
-  const core = new DshTeam({ home, log: logFn });
-  const routes = createRoutes(core);
+  // 先占端口、再构造 core：DshTeam 构造器里的 recoverAll() 会把 running 任务回退为 ready、
+  // 把在途成员标成 interrupted（并写事件/ expire 审批）。重复启动的 sidecar 实例如果先构造
+  // 再 listen，就会在 EADDRINUSE 退出前污染共享 team.db，表现为「sidecar 重启把自动调度拦住」。
+  // 所以必须确保本进程是唯一占用该端口的实例之后，才允许触碰 team.db。
+  let core = null;
+  let routes = [];
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -290,6 +304,7 @@ export async function startServer({ home, port = 4317, host = '127.0.0.1', log =
 
     // SSE（无鉴权：面板与 API 均改为免 token，sidecar 只监听本机回环）
     if (pathname === '/api/events' && req.method === 'GET') {
+      if (!core) { return sendJson(res, 503, { error: { code: 'E_STARTING', message: 'sidecar is starting' } }); }
       const last = Number(url.searchParams.get('lastEventId') || req.headers['last-event-id'] || 0) || 0;
       try {
         core.sse.subscribe(req, res, { teamId: url.searchParams.get('team'), member: url.searchParams.get('member'), lastEventId: last });
@@ -299,6 +314,7 @@ export async function startServer({ home, port = 4317, host = '127.0.0.1', log =
 
     // 鉴权已按需求移除：API 免 token 直接访问（仅限回环监听；如需暴露远端请自行加访问控制）
 
+    if (!core) return sendJson(res, 503, { error: { code: 'E_STARTING', message: 'sidecar is starting' } });
     const matched = routes.find(([m, re]) => m === req.method && re.test(pathname));
     if (!matched) {
       if (pathname.startsWith('/api/')) return sendJson(res, 404, ERR.notFound('route').toJSON());
@@ -331,6 +347,23 @@ export async function startServer({ home, port = 4317, host = '127.0.0.1', log =
   const actualPort = server.address().port;
   const url = `http://${host}:${actualPort}`;
 
+  // 同一 home 只允许一个 sidecar 实例：run/sidecar.json 指向仍存活的其他进程 → 拒绝启动，
+  // 绝不对共享 team.db 做恢复（两个实例并发改写会互相冲掉在途现场）。
+  const alivePid = readAliveSidecarPid(home);
+  if (alivePid) {
+    try { server.close(); } catch { /* ignore */ }
+    throw new Error(`E_ALREADY_RUNNING: dsh-team sidecar 已在运行（pid ${alivePid}，data=${home}）；同一 data 目录不要再启动第二个实例。`);
+  }
+
+  // 端口已被本进程独占：此时才构造 core 并执行 recoverAll()，重复实例在 listen 阶段就已 EADDRINUSE 退出。
+  try {
+    core = new DshTeam({ home, log: logFn });
+    routes = createRoutes(core);
+  } catch (e) {
+    try { server.close(); } catch { /* ignore */ }
+    throw e;
+  }
+
   // 运行指针，供 CLI up/down 发现
   const runDir = path.join(home, 'run');
   fs.mkdirSync(runDir, { recursive: true });
@@ -338,8 +371,13 @@ export async function startServer({ home, port = 4317, host = '127.0.0.1', log =
 
   const close = async () => {
     try { server.close(); } catch { /* ignore */ }
-    try { core.close(); } catch { /* ignore */ }
-    try { fs.rmSync(path.join(runDir, 'sidecar.json'), { force: true }); } catch { /* ignore */ }
+    try { core?.close(); } catch { /* ignore */ }
+    // 只删自己的指针：换端口并发实例退出时不能抹掉活实例的发现记录
+    try {
+      const file = path.join(runDir, 'sidecar.json');
+      const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Number(rec?.pid) === process.pid) fs.rmSync(file, { force: true });
+    } catch { /* ignore */ }
   };
   return { server, core, token, port: actualPort, url, home, close };
 }

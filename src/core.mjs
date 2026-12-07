@@ -1985,7 +1985,23 @@ export class DshTeam {
   }
 
   // ---------- 恢复 ----------
+  /** run/sidecar.json 记录的 sidecar 仍存活且不是本进程 → 同一 home 已有另一个实例在服务。 */
+  anotherSidecarAlive() {
+    try {
+      const raw = fs.readFileSync(path.join(this.home, 'run', 'sidecar.json'), 'utf8');
+      const pid = Number(JSON.parse(raw)?.pid);
+      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    } catch { return false; }
+  }
+
   recoverAll() {
+    // 纵深防御：手工把第二个 up 指到同一 --data、换了端口时 listen 不会冲突，但两个实例共享同一个
+    // team.db —— 后来者绝不能把另一个活实例的在途现场判成中断（否则成员会话被误杀）。
+    if (this.anotherSidecarAlive()) {
+      this.log({ level: 'warn', msg: 'skip recoverAll: another sidecar is serving this data dir' });
+      return 0;
+    }
     const teams = this.get('SELECT id FROM team').all();
     let recovered = 0;
     for (const t of teams) {
