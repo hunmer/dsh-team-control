@@ -65,7 +65,10 @@ export function createRoutes(core) {
     // teams
     ['POST', /^\/api\/teams$/, async (ctx) => C.createTeam(ctx.body)],
     ['GET', /^\/api\/teams$/, async (ctx) => ({ items: C.listTeams({ archived: qs(ctx.url).get('archived') === '1' }) })],
-    ['GET', /^\/api\/teams\/by-lead\/([^/]+)$/, async (ctx) => ({ item: C.teamByLead(decodeURIComponent(ctx.p[0])) })],
+    ['GET', /^\/api\/teams\/by-lead\/([^/]+)$/, async (ctx) => {
+      const sid = decodeURIComponent(ctx.p[0]);
+      return { item: C.teamByLead(sid), items: C.listTeamsByLead(sid) };
+    }],
     ['GET', /^\/api\/teams\/([^/]+)$/, async (ctx) => C.teamView(C.getTeam(ctx.p[0]))],
     ['PATCH', /^\/api\/teams\/([^/]+)$/, async (ctx) => C.patchTeam(ctx.p[0], ctx.body)],
     ['POST', /^\/api\/teams\/([^/]+)\/stop$/, async (ctx) => C.stopTeam(ctx.p[0], ctx.body.reason)],

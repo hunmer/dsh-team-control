@@ -30,6 +30,8 @@ window.__ModuleLoader__.load({
         members_open: '在侧栏打开该成员的对话',
         members_empty: '本会话没有团队成员',
         members_running_count: '运行中 {n}',
+        team_prev: '上一个团队',
+        team_next: '下一个团队',
         // ---- 右上角团队卡片（affectui AgentFindings 移植）----
         card_open: '展开团队卡片',
         card_close: '收起团队卡片',
@@ -84,6 +86,8 @@ window.__ModuleLoader__.load({
         members_open: 'Open this member’s conversation in the sidebar',
         members_empty: 'No team members in this session',
         members_running_count: '{n} running',
+        team_prev: 'Previous team',
+        team_next: 'Next team',
         card_open: 'Show team card',
         card_close: 'Hide team card',
         card_stop: 'Stop team',
@@ -153,6 +157,9 @@ window.__ModuleLoader__.load({
 .dsht-afc-bar-head { display:inline-flex; align-items:center; gap:6px; min-width:0; flex:none; max-width:220px; }
 .dsht-afc-bar-mark { display:inline-flex; flex:none; color:var(--dsw-alias-brand-primary); }
 .dsht-afc-bar-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dsht-afc-bar-nav { display:inline-flex; align-items:center; gap:2px; flex:none; }
+.dsht-afc-bar-navbtn { display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; padding:0; border:1px solid var(--dsw-alias-border-l1); border-radius:5px; background:transparent; color:var(--dsw-alias-label-secondary); cursor:pointer; }
+.dsht-afc-bar-navbtn:hover { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
 /* 标题旁只留「状态点 + 运行中数量」：与右侧严重/警告计数、成员 chip 的红点保持同一套视觉 */
 .dsht-afc-bar-live { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:11px; color:var(--dsw-alias-label-secondary); font-variant-numeric:tabular-nums; white-space:nowrap; }
 .dsht-afc-bar-live .dsht-afc-bar-dot { background:var(--dsw-alias-label-tertiary); }
@@ -341,6 +348,11 @@ window.__ModuleLoader__.load({
       const emit = () => {
         for (const fn of listeners) { try { fn(); } catch { /* 单个订阅出错不影响其他 */ } }
       };
+      const rememberTeam = (teamId) => {
+        if (!teamId) return;
+        lastTeamId = teamId;
+        try { window.sessionStorage.setItem(LAST_TEAM_KEY, teamId); } catch { /* ignore */ }
+      };
       return {
         setActive(sessionId) {
           const next = sessionId || null;
@@ -353,10 +365,7 @@ window.__ModuleLoader__.load({
         focusTeam(teamId) {
           const next = teamId || null;
           forcedTeamId = next;
-          if (next) {
-            lastTeamId = next;
-            try { window.sessionStorage.setItem(LAST_TEAM_KEY, next); } catch { /* ignore */ }
-          }
+          if (next) rememberTeam(next);
           emit();
         },
         /** teamId 为 null 表示「查过了，这个会话没有团队」；重复写入相同值不触发渲染。 */
@@ -364,15 +373,52 @@ window.__ModuleLoader__.load({
           if (!sessionId) return;
           const prev = byId.get(sessionId);
           const nextTeam = teamId || null;
-          const teamChanged = !prev || prev.teamId !== nextTeam;
-          const lastChanged = !!nextTeam && nextTeam !== lastTeamId;
-          if (lastChanged) {
-            lastTeamId = nextTeam;
-            try { window.sessionStorage.setItem(LAST_TEAM_KEY, nextTeam); } catch { /* ignore */ }
-          }
-          if (!teamChanged && !lastChanged) return;
-          byId.set(sessionId, { teamId: nextTeam });
+          if (prev && prev.teamId === nextTeam) return;
+          byId.set(sessionId, Object.assign({}, prev || {}, { teamId: nextTeam }));
+          if (nextTeam) rememberTeam(nextTeam);
           emit();
+        },
+        /**
+         * 更新本会话的团队列表（旧 → 新由服务端决定，这里收「新 → 旧」顺序）。
+         * 自动选最新团队：首次解析、当前团队失效、或检测到新团队出现时切换；否则保留用户手动选择。
+         */
+        setTeams(sessionId, teams) {
+          if (!sessionId) return null;
+          const list = (Array.isArray(teams) ? teams : [])
+            .filter((team) => team && team.id)
+            .map((team) => ({ id: String(team.id), name: team.name || String(team.id) }));
+          const ids = list.map((team) => team.id);
+          const newestTeamId = ids[0] || null;
+          const prev = byId.get(sessionId) || null;
+          const prevList = prev && Array.isArray(prev.teams) ? prev.teams : [];
+          const prevIds = prevList.map((team) => team.id);
+          const listChanged = ids.length !== prevIds.length
+            || ids.some((id, index) => id !== prevIds[index])
+            || list.some((team, index) => !prevList[index] || prevList[index].name !== team.name);
+          const newestChanged = !!prev && prev.newestTeamId !== newestTeamId;
+          let nextTeam = prev ? prev.teamId : null;
+          if (!nextTeam || !ids.includes(nextTeam)) nextTeam = newestTeamId;
+          else if (newestTeamId && newestChanged) nextTeam = newestTeamId;
+          const teamChanged = !prev || prev.teamId !== nextTeam;
+          if (!listChanged && !teamChanged && !newestChanged) return nextTeam;
+          byId.set(sessionId, { teamId: nextTeam, teams: list, newestTeamId });
+          if (nextTeam) rememberTeam(nextTeam);
+          emit();
+          return nextTeam;
+        },
+        /** 用户点击进度条左右图标：只切手动选择，不改变「最新团队」基准。 */
+        selectTeam(sessionId, teamId) {
+          if (!sessionId) return null;
+          const prev = byId.get(sessionId) || null;
+          if (!prev) return null;
+          const list = Array.isArray(prev.teams) ? prev.teams : [];
+          if (!teamId || !list.some((team) => team.id === teamId)) return prev.teamId || null;
+          if (prev.teamId === teamId) return teamId;
+          byId.set(sessionId, Object.assign({}, prev, { teamId }));
+          if (active === sessionId) forcedTeamId = null;
+          rememberTeam(teamId);
+          emit();
+          return teamId;
         },
         get(sessionId) { return (sessionId && byId.get(sessionId)) || null; },
         /** 当前会话的工作目录：看板据此默认选中对应工作区。 */
@@ -1140,15 +1186,27 @@ window.__ModuleLoader__.load({
       };
     }
 
-    /** 读 sidecar：/status 里按子会话 agentSessionId 认出团队，再补任务、事件与成员计划。 */
-    async function loadSnapshot(sessionIds) {
-      const wanted = new Set(sessionIds);
+    /**
+     * 读 sidecar：优先按当前选中的 teamId 拉团队；未指定时再从子会话反查，
+     * 多团队同属一个 Lead 时取最新创建的那一个（/teams 按创建时间升序）。
+     */
+    async function loadSnapshot(sessionIds, selectedTeamId) {
+      const wanted = new Set(sessionIds || []);
       const [status, teams] = await Promise.all([fetchJson('/status'), fetchJson('/teams')]);
       const all = (status && status.members) || [];
-      const mine = all.filter((member) => member && member.agentSessionId && wanted.has(member.agentSessionId));
-      if (!mine.length) return null;
-      const teamId = mine[0].teamId;
-      const team = ((teams && teams.items) || []).find((item) => item.id === teamId) || { id: teamId, name: teamId };
+      const teamItems = (teams && teams.items) || [];
+      let teamId = selectedTeamId || null;
+      if (!teamId) {
+        const mine = all.filter((member) => member && member.agentSessionId && wanted.has(member.agentSessionId));
+        if (!mine.length) return null;
+        const candidate = new Set(mine.map((member) => member.teamId).filter(Boolean));
+        const ordered = teamItems.filter((item) => item && candidate.has(item.id));
+        teamId = ordered.length ? ordered[ordered.length - 1].id : mine[0].teamId;
+      }
+      if (!teamId) return null;
+      const teamExists = teamItems.some((item) => item && item.id === teamId);
+      if (selectedTeamId && !teamExists && !all.some((member) => member && member.teamId === teamId)) return null;
+      const team = teamItems.find((item) => item && item.id === teamId) || { id: teamId, name: teamId };
       const members = all.filter((member) => member && member.teamId === teamId && member.status !== 'retired');
       const encoded = encodeURIComponent(teamId);
       const [tasksRes, eventsRes, todosRes] = await Promise.all([
@@ -1434,6 +1492,30 @@ window.__ModuleLoader__.load({
         const selfRow = sessionId && byId ? byId[sessionId] : null;
         const selfCwd = (selfRow && typeof selfRow.cwd === 'string' && selfRow.cwd) || '';
         const card = useCard(sessionId);
+        const [teams, setTeams] = React.useState([]);
+        const [selectedTeamId, setSelectedTeamId] = React.useState(null);
+        // 团队切换时立刻把卡片换成新团队的空快照，避免旧团队成员/名称在新团队 id 下多挂一帧。
+        const resetCardForTeam = (teamId, list) => {
+          if (!sessionId || !teamId) return;
+          const prevCard = cardStore.get(sessionId);
+          if (prevCard && prevCard.teamId === teamId) return;
+          const meta = (list || []).find((team) => team && team.id === teamId);
+          cardStore.set(sessionId, {
+            phase: 'ready',
+            teamId,
+            teamName: (meta && meta.name) || teamId,
+            agents: [],
+            findings: [],
+            running: 0,
+            memberCount: 0,
+            asOf: Date.now(),
+            error: null,
+            misses: 0,
+            open: false,
+            pinned: false,
+            focus: null,
+          });
+        };
         // 实时会话运行状态：手动发消息唤醒已停止的成员时，sidecar 快照仍是 idle
         const statusMap = typeof (props && props.useSessionStatus) === 'function'
           ? props.useSessionStatus((state) => state)
@@ -1453,9 +1535,9 @@ window.__ModuleLoader__.load({
           return undefined;
         }, [sessionId, selfCwd]);
 
-        // 解析本会话的团队并记住；首次解析到团队时把「编排」页自动推到右侧栏（每会话一次）。
-        // 只查团队每次挂载都做（很便宜），「自动打开」只有一次 —— 切回已经打开过的会话时
-        // 不再打扰用户，但仍能拿到自己的团队，避免面板显示第一个工作区的团队。
+        // 轮询本会话的全部团队（新 → 旧）：新团队出现时自动切到最新；
+        // 用户手动切到旧团队后保持选择，直到又出现新团队。首次解析到团队时把「编排」页
+        // 自动推到右侧栏（每会话一次）。
         React.useEffect(() => {
           if (!sessionId) return undefined;
           let stopped = false;
@@ -1464,16 +1546,23 @@ window.__ModuleLoader__.load({
           const tick = async () => {
             if (stopped) return;
             attempt += 1;
-            let team = null;
+            let payload = null;
             try {
               const res = await fetch(SIDECAR_BASE + '/api/teams/by-lead/' + encodeURIComponent(sessionId),
                 { headers: { accept: 'application/json' } });
-              if (res && res.ok) team = ((await res.json()) || {}).item || null;
+              if (res && res.ok) payload = await res.json();
             } catch { /* sidecar 没起：下一轮再试 */ }
             if (stopped) return;
-            if (team) {
-              sessionTeamStore.set(sessionId, team.id || null);
-              pendingTeamId = team.id || null;
+            const items = payload && Array.isArray(payload.items)
+              ? payload.items
+              : (payload && payload.item ? [payload.item] : []);
+            const valid = items.filter((team) => team && team.id);
+            if (valid.length) {
+              const selected = sessionTeamStore.setTeams(sessionId, valid);
+              setTeams(valid);
+              setSelectedTeamId(selected);
+              resetCardForTeam(selected, valid);
+              pendingTeamId = selected || null;
               const key = AUTO_OPEN_KEY + sessionId;
               let opened = false;
               try { opened = window.sessionStorage.getItem(key) === '1'; } catch { /* ignore */ }
@@ -1481,10 +1570,13 @@ window.__ModuleLoader__.load({
                 try { window.sessionStorage.setItem(key, '1'); } catch { /* ignore */ }
                 openTeamPanel(getService, sessionId);
               }
-              return;
+            } else if (attempt >= 3) {
+              // 连续几次都没有团队就先按「无团队」放行面板，之后仍然会继续轮询补上
+              sessionTeamStore.setTeams(sessionId, []);
+              setTeams([]);
+              setSelectedTeamId(null);
+              pendingTeamId = null;
             }
-            // 连续几次都没有团队就先按「无团队」放行面板，之后仍然会继续轮询补上
-            if (attempt >= 3) sessionTeamStore.set(sessionId, null);
             // 前 1 分钟勤快点（刚建团队），之后降频，避免长期空转
             timer = setTimeout(tick, attempt < 20 ? 3000 : 15000);
           };
@@ -1495,10 +1587,33 @@ window.__ModuleLoader__.load({
         React.useEffect(() => {
           if (!sessionId || !kidsKey) return undefined;
           cardStore.setActive(sessionId);
+          const teamId = selectedTeamId || null;
+          if (teamId) {
+            const prevCard = cardStore.get(sessionId);
+            if (prevCard.teamId !== teamId) {
+              // 切换团队先落一份空快照，避免旧团队成员/名称继续挂在新团队 id 下。
+              const meta = (teams || []).find((team) => team.id === teamId);
+              cardStore.set(sessionId, {
+                phase: 'ready',
+                teamId,
+                teamName: (meta && meta.name) || teamId,
+                agents: [],
+                findings: [],
+                running: 0,
+                memberCount: 0,
+                asOf: Date.now(),
+                error: null,
+                misses: 0,
+                open: false,
+                pinned: false,
+                focus: null,
+              });
+            }
+          }
           let stopped = false;
           const run = () => {
             const request = requestGate.begin(sessionId);
-            loadSnapshot(kidsKey.split(','))
+            loadSnapshot(kidsKey.split(','), teamId)
               .then((snapshot) => {
                 if (stopped || !requestGate.accept(request)) return;
                 applySnapshot(sessionId, snapshot);
@@ -1516,7 +1631,7 @@ window.__ModuleLoader__.load({
             // 离开这个会话就把浮层让给别的会话，避免卡片挂在已关闭的会话上
             if (cardStore.active === sessionId) cardStore.setActive(null);
           };
-        }, [sessionId, kidsKey]);
+        }, [sessionId, kidsKey, selectedTeamId]);
 
         // 停止团队：二次确认弹窗挂在进度条里（原卡片顶栏按钮的一部分）。
         // 状态带 teamId 归属：团队换了自然回到 idle，不依赖 reset effect。
@@ -1578,6 +1693,19 @@ window.__ModuleLoader__.load({
         const focus = card.open && card.focus ? card.focus : null;
         const busy = stopState === 'busy';
         const stopped = stopState === 'done';
+        // 进度条左右切换：列表按新 → 旧排列，左右两端循环；左移向最新、右移向更旧。
+        const navIds = (teams || []).map((team) => team && team.id).filter(Boolean);
+        const currentTeamId = selectedTeamId || card.teamId;
+        const currentNav = navIds.indexOf(currentTeamId);
+        const switchTeam = (delta) => {
+          if (navIds.length < 2) return;
+          const base = currentNav >= 0 ? currentNav : 0;
+          const nextId = navIds[(base + delta + navIds.length) % navIds.length];
+          const selected = sessionTeamStore.selectTeam(sessionId, nextId) || nextId;
+          resetCardForTeam(selected, teams);
+          pendingTeamId = selected;
+          setSelectedTeamId(selected);
+        };
         const chipTitle = (agent) => {
           const raw = agent.statusRaw || agent.status || 'running';
           const task = agent.status === 'failed' ? t('card_stopped')
@@ -1595,6 +1723,27 @@ window.__ModuleLoader__.load({
         h('span', { className: 'dsht-afc-bar-head' },
           h('span', { className: 'dsht-afc-bar-mark' }, h(Spark, { size: 12 })),
           h('span', { className: 'dsht-afc-bar-name', 'data-dsh-team-name': '' }, name),
+          navIds.length > 1
+            ? h('span', { className: 'dsht-afc-bar-nav', 'data-dsh-team-count': String(navIds.length) },
+              h('button', {
+                type: 'button',
+                className: 'dsht-afc-bar-navbtn',
+                'data-dsh-team-nav': 'prev',
+                title: t('team_prev'),
+                'aria-label': t('team_prev'),
+                onClick: () => switchTeam(-1),
+              }, h('svg', { width: 10, height: 10, viewBox: '0 0 14 14', fill: 'none', 'aria-hidden': 'true' },
+                h('path', { d: 'M8.6 3.2 4.8 7l3.8 3.8', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }))),
+              h('button', {
+                type: 'button',
+                className: 'dsht-afc-bar-navbtn',
+                'data-dsh-team-nav': 'next',
+                title: t('team_next'),
+                'aria-label': t('team_next'),
+                onClick: () => switchTeam(1),
+              }, h('svg', { width: 10, height: 10, viewBox: '0 0 14 14', fill: 'none', 'aria-hidden': 'true' },
+                h('path', { d: 'M5.4 3.2 9.2 7l-3.8 3.8', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }))))
+            : null,
           h('span', { className: 'dsht-afc-bar-live', 'data-status': liveStatus, title: summary },
             h('span', { className: 'dsht-afc-bar-dot' }),
             h('span', null, String(runningCount))),

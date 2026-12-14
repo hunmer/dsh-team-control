@@ -86,9 +86,18 @@ export class DshTeam {
     const sid = sessionId ? String(sessionId) : '';
     if (!sid) return null;
     const row = this.get(
-      'SELECT * FROM team WHERE lead_session_id=? AND archived_at IS NULL ORDER BY created_at DESC LIMIT 1'
+      'SELECT * FROM team WHERE lead_session_id=? AND archived_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1'
     ).get(sid);
     return row ? this.teamView(row) : null;
+  }
+
+  /** 同一 Lead 会话下的所有未封存团队（新 → 旧）：聊天框进度条据此自动切到最新团队并左右切换。 */
+  listTeamsByLead(sessionId) {
+    const sid = sessionId ? String(sessionId) : '';
+    if (!sid) return [];
+    return this.get(
+      'SELECT * FROM team WHERE lead_session_id=? AND archived_at IS NULL ORDER BY created_at DESC, rowid DESC'
+    ).all(sid).map((t) => this.teamView(t));
   }
 
   teamView(t) {
