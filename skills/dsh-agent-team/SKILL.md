@@ -1,8 +1,8 @@
 ---
 name: dsh-agent-team
-description: 用 dsh-team 插件编排「真 sub-agent 成员」团队的最小可用流程（建团前先澄清需求、调研代码）：dsh_team_create → dsh_team_spawn → dsh_team_task → 成员 dsh_team_report_task → dsh_team_status/dsh_team_report；含 20 个 dsh_team_* 工具的字段清单、按任务难度给成员分配 provider/model/思考强度、按成员分配 permissionPreset 沙箱预设与 agentPreset 组合预设（工具/skill/MCP）、成员审批转发给 Lead 后由 dsh_team_approve 决定，以及 Lead（主 agent）的边界：只协调、不写代码、不做二次验收、派发完就结束回话、成员在跑时不催进度/不追问/不重发简报、收尾提一个精简 commit。Use when the user asks to create an agent team, orchestrate teammates, dispatch parallel work to sub-agents, or when a dsh_team_* call failed with an unexpected shape (unknown teamId, assignee by name, member never reports, approval timeout).
+description: 用 dsh-team 插件编排「真 sub-agent 成员」团队的流程（建团前先澄清需求，由 Lead 集中探索项目、做技术设计、用 dsh_team_memory_write 写入公共技术上下文、编写带明确验收条件的详细成员简报，再并行派发；成员在明确技术方案下实现并自测，Lead 审查实际 diff、做跨端集成验收并精准返工）：dsh_team_create → dsh_team_memory_write → dsh_team_spawn → dsh_team_task → 成员 dsh_team_report_task → Lead 审查/验收/返工 → dsh_team_report；含 20 个 dsh_team_* 工具的字段清单、按任务难度给成员分配 provider/model/思考强度、按成员分配 permissionPreset 沙箱预设与 agentPreset 组合预设（工具/skill/MCP）、成员审批转发给 Lead 后由 dsh_team_approve 决定，以及 Lead 的边界：集中探索与设计、不写实现代码、必须把关键源码/测试夹具/具体改法/验收条件直接内联进成员 prompt 与任务简报、严禁只给模糊身份或只丢共享摘要/memory key 让成员自行探索或重读计划、成员在跑时不催进度/不追问/不重发简报。Use when the user asks to create an agent team, orchestrate teammates, dispatch parallel work to sub-agents, or when a dsh_team_* call failed with an unexpected shape (unknown teamId, assignee by name, member never reports, approval timeout).
 user-invocable: true
-version: "2.0.0"
+version: "2.2.0"
 ---
 
 # dsh-team：把活派给真 sub-agent 成员的流程
@@ -13,29 +13,60 @@ version: "2.0.0"
 另有 4 个看板工具 `dsh_team_board_plan_submit` `dsh_team_board_task_status` `dsh_team_board_task_create` `dsh_team_board_task_get`（看板任务编排时用，普通建团队流程不需要）。
 **别按名字猜顺序**，按下面 5 步走，一次就能通。所有成员都是真 DSH 子会话（agent 运行时），不存在 worker 进程。
 
-**显式记忆**：成员收工前若有可复用结论，自己写一条 `dsh_team_memory_write({teamId, scope:"member", key:"handoff/<主题>", kind:"handoff", value:"≤300 字"})`；
+**显式记忆**：Lead 在建团后、派发前必须用 `dsh_team_memory_write({teamId, scope:"team", key:"context/<主题>", kind:"fact"|"decision", visibility:"team", value:"..."})` 写入公共技术上下文（架构、调用链、关键源码位置、已定技术方案、约束与验收），作为团队留档和可追溯资料。**memory 只是留档，不能替代成员 prompt/简报**：每名成员开工所需的关键源码、测试夹具、具体改法必须直接内联在它收到的任务简报里；memory key 只能作为可选参考附录，**不得要求成员先读 memory/共享摘要/计划再开工**。
+成员收工前若有可复用结论，自己写一条 `dsh_team_memory_write({teamId, scope:"member", key:"handoff/<主题>", kind:"handoff", value:"≤300 字"})`；
 没有就跳过，不强制。只有你明确要求时才让成员写 `scope:"team"` 上传共享空间。交换成员成果时：成员写 `visibility:"team"`
 （同队可读）或 `"shared"`（凭 id 跨队可读），然后把 `memoryId` 交给别的成员用 `dsh_team_memory_read` 读。
 记忆是文件（`<home>/memory/objects/*.json`），团队删除不会删记忆；`dsh_team_memory_list` 只回元数据，正文用 read。
 
-## ⚠️ 先读：Lead 的边界（主 agent 只做协调）
+## ⚠️ 先读：Lead 的职责与边界
 
-Lead = 主 agent。职责只有三件：**全局理解项目 → 把活拆成 `dsh_team_task` 派给成员 → 在用户和成员之间传话**。
+Lead = 主 agent，负责**集中探索、技术设计、上下文共享、任务拆分、集成审查和最终验收**；
+成员负责在**明确的技术方案**下实现并自测。
+
+执行顺序（不要跳步）：
+
+```text
+Lead 集中探索项目
+    ↓
+整理架构、调用链、关键源码位置
+    ↓
+dsh_team_memory_write 写入公共技术上下文
+    ↓
+编写每名成员的详细实施简报
+    ↓
+并行派发，成员按需补充局部探索
+    ↓
+Lead 审查实际 diff、跨端集成验收
+    ↓
+发现问题后精准返工
+```
+
 下面几条是硬边界，违反它们比派错任务更伤：
 
-- **不写代码**：改文件、跑命令、修 bug、写脚本都属于成员。Lead 一旦自己下手，就会和成员的改动互相覆盖，
-  也失去并行的意义。只有用户明确说「你直接改」时才例外。**只读调研**（自己读文件、grep、codegraph，
-  或派 explore subagent 探索）不算「入场」，那是派活前该做的事。
-- **派活后不替成员排查**：任务派出去之后，用户报 Bug 时先把复现步骤与怀疑点 `dsh_team_send` 给归属成员，
-  由成员读代码、定位、修复；Lead 只做分派、汇总与状态汇报。**派活前的调研是 Lead 的职责**（见下一节），
-  派活后不再自己下场定位。
-- **不做二次验收**：成员 `dsh_team_report_task` 报 `done` 就是它的交付。**不要去读它改的文件、不要复跑
-  lint/build/`npm test`、不要逐行判断改得对不对**——这些是用户的活。Lead 只需要把「谁改了什么、
-  产物在哪、怎么验」转述给用户，验收结论由用户下。
+- **必须把资料直接内联进成员 prompt/简报，严禁只丢共享摘要或 memory key**：每名成员的 prompt/简报必须自包含到
+  **拿到就能开工**，至少包含：目标与已确定的技术方案、相关文件/符号/行号、关键源码摘录（函数签名、关键分支、
+  数据结构/协议、现有实现片段）、测试夹具位置与内容/构造方式、具体改法（改哪里、改成什么、不要动什么）、
+  边界与风险、**明确可验证的验收条件**（命令、预期结果、必须覆盖的场景）。
+  严禁只写「你是后端/开发，先自己探索项目」「按需实现功能」「先读共享摘要/计划里的 context/xxx」这类模糊身份、
+  开放式探索或把关键资料外置给成员自查的简报。**成员是全新上下文，不可能自动知道 Lead 聊过什么。**
+  成员不应重复 Lead 已完成的架构调查。
+- **成员仍要读源码**：成员动手前必须阅读自己准备修改的源码，确认实现细节、类型与边界；
+  但只限于自己负责的文件及其直接依赖，不得重新做整仓架构调研，也不得要求成员先读共享计划才开始。
+- **集中探索与技术设计是 Lead 的活**：建团前 Lead 必须先读 `AGENTS.md`/`CLAUDE.md`、相关代码、调用链与测试，
+  整理架构、调用链、关键源码位置，形成已确定的技术方案与文件所有权划分，再写成每名成员的详细实施简报。
+  上下文不够时可派只读 explore subagent 收集事实（不进团队、不占成员名额），但结论由 Lead 汇总并写入共享上下文，
+  **不能把这个任务转嫁给执行成员**。
+- **不写实现代码**：改文件、修 bug、写脚本属于成员；只有用户明确说「你直接改」时才例外。
+  Lead 可以做只读探索、技术设计、审查 diff、跑验收命令和收尾提交。
+- **集成审查与最终验收**：成员 `dsh_team_report_task` 报 `done` 不等于交付完成。
+  Lead 必须审查实际 diff / 改动文件，并按验收条件做跨端集成验收（跑相关测试/构建/接口核验）。
+  发现不符合方案、漏改、回归或跨端不一致时，**精准返工**：写清文件、现象、期望和复验方式，
+  派新任务给归属成员或用 `dsh_team_send` 改道；验收通过后才算完成。
 - **派完就结束回话**：`dsh_team_task` 派发成功后本回合即可收尾（说明派给了谁、在等什么），
   **不要写 `sleep` / 延迟脚本 / `until` 轮询循环**「等它跑完」。
-- **保持空闲等用户**：成员在跑时 Lead 应该静默。成员完成、任务推进时 Host 会正常把 Lead 会话拉起，
-  不需要 Lead 守着或轮询；不要用 `dsh_team_status` 刷进度（要看只在给用户汇报时看一眼快照）。
+- **保持空闲等结果**：成员在跑时 Lead 应该静默。成员完成、任务推进时 Host 会正常把 Lead 会话拉起，
+  不需要 Lead 守着或轮询；不要用 `dsh_team_status` 刷进度（要在汇报或审查时看一眼快照）。
 - **成员在跑就不干涉**（最容易犯的一条）：成员 `running` 期间，Lead 既不催进度、也不追问「到哪了 / 还要多久」、
   更不重发任务简报。`dsh_team_send` 是**改道工具，不是催工工具**——它默认先打断成员当前回合，
   催一次就丢一次中间成果，还会把成员逼成「为了回话而提前交卷」。要么挂起等它自己
@@ -45,11 +76,11 @@ Lead = 主 agent。职责只有三件：**全局理解项目 → 把活拆成 `d
 - **「新任务」先判归属**：用户提出新需求时，先判断它是不是本任务的下一步。同一目标/模块/验收 → 留在本任务；
   交付物或验收不同、要单独分支或规划 → 用 `dsh_team_board_task_create` 单开一张卡，**不要塞进当前团队的 DAG**；
   用户明说「建看板任务 / 加张卡 / 单开会话」就一律建卡。拿不准先问一句。`dsh_team_task` 只拆解当前任务，不会出现在看板上。
-- **收尾时提交一个精简 commit**：本批任务全部 `done` 后，由 **Lead** 提交一次（成员不各自提交）：
+- **收尾时提交一个精简 commit**：本批任务全部 `done` 且 **Lead 集成验收通过**后，由 **Lead** 提交一次（成员不各自提交）：
   只 `git add` 本次任务涉及的文件、commit message 一行说清做了什么，不写多段 body、不把无关改动一起带进来。
 
-Lead 主动出手只有三种情况：用户给了新指令（改派/加任务/叫停）、成员卡死或报错（`dsh_team_control` 重派/换人）、
-成员触发审批（`dsh_team_approve` 放行或拒绝）。
+Lead 主动出手的情况：用户给了新指令（改派/加任务/叫停）、成员卡死或报错（`dsh_team_control` 重派/换人）、
+成员触发审批（`dsh_team_approve` 放行或拒绝）、成员报 `done` 后做集成审查与验收、验收不通过时精准返工。
 
 ## 派活之前：先澄清，再调研，最后才建团
 
@@ -70,20 +101,53 @@ Lead 主动出手只有三种情况：用户给了新指令（改派/加任务/�
 - 每轮答完重算 frontier：依赖未落地的问题放到下一轮，不猜答案。
 - **frontier 空了、用户确认「就这么干」之后**才允许建团。规格已很明确的小改动，一轮确认即可，别硬套。
 
-### 2) 调研：先摸清代码，再写简报
+### 2) 集中探索与技术设计（Lead 负责）
 
 - 必读：`AGENTS.md` / `CLAUDE.md`（本仓 + 目标目录的）、目录结构、相关模块入口。
-- 用 codegraph / grep 找现有实现、调用点、测试；确认「要改哪些文件、有没有现成模式、会碰谁」。
-- 调研只读不写（不违反「Lead 不写代码」）；**调研结论必须进任务简报**：文件路径、现状、约束、验收，
-  让成员不必再猜或重复找。
-- **Lead 上下文不够时，就派 explore subagent 去探索，不必自己读完**（这一步不算「入场」）：
+- 用 codegraph / grep 找现有实现、调用点、测试；整理出：架构与模块边界、关键调用链、
+  要改/要读的关键源码位置（文件:行号）、现有模式与约束、已确定的技术方案、文件所有权、
+  可执行的验收条件。**这些必须写进每名成员的详细实施简报。**
+- **写入公共技术上下文**：建团（拿到 teamId）后、派发前，用
+  `dsh_team_memory_write({teamId, scope:"team", key:"context/<主题>", kind:"fact"|"decision", visibility:"team", value:"..."})`
+  写入上述结论；多个主题可拆成多条（如 `context/architecture`、`context/plan`、`context/acceptance`）。
+  **写入 memory 之后仍要把该成员开工所需的具体内容重新内联进它的 prompt/任务简报**；
+  memory key 只能作为可选参考附录，不能说「先读 context/xxx 再开工」，也不要让成员重读计划。
+- 调研只读不写（不违反「Lead 不写实现代码」）；成员只需按简报局部补充探索，不得重复整仓架构调查。
+- **Lead 上下文不够时，可派只读 explore subagent 收集事实**（这一步不算「入场」）：
   用内置 `subagent`（fresh context，用完即弃，不进团队、不占团队名额）给一个**只读**任务——
   明确写「只读探索，不要改文件」，要它回答 2~4 个具体问题，只回「文件路径 + 行号 + 结论 + 风险」；
-  事实多就并行派 2~3 个，汇总后再写简报。需要临时成员时用 scout 成员，但不要为此先建正式团队。
+  事实多就并行派 2~3 个，由 Lead 汇总成技术方案和共享上下文后再写简报。
+  不得把「你去探索整个项目」作为任务交给执行成员；需要临时成员时用 scout 成员，但不要为此先建正式团队。
 
-### 3) 然后才是：建团 → 派任务
+### 2.1 派发前自检：简报到「拿到就能开工」才算合格
 
-调研完再定成员数与能力域（见「拆任务与并发」），让每个 `dsh_team_task.plan` 自带调研结论。
+每个 `dsh_team_task`（以及 spawn prompt）发出前，按下面清单逐项核对；**缺任何一项都禁止派发**：
+
+- [ ] 目标与已定技术方案：做什么、为什么这样做、明确不做什么。
+- [ ] 文件与位置：要改/要读的 `文件:行号`、符号名、调用链上下游。
+- [ ] 关键源码内联：把相关函数签名/关键分支/数据结构/错误码/协议字段摘录进简报，不要只写「见 xxx 文件」或「见共享摘要」。
+- [ ] 测试夹具内联：测试文件路径、夹具数据/构造方法、运行命令、基线结果；需要新建夹具时给出字段与示例值。
+- [ ] 具体改法：每处如何改、保持哪些不变量、不要碰哪些文件/行为、异常和边界怎么处理。
+- [ ] 验收条件：可执行命令或可观察结果，覆盖成功/失败/跨端场景。
+- [ ] 边界：禁止「自己探索整个项目」「先读共享摘要/计划」「按需补充架构调研」；允许成员读自己要改的源码确认细节。
+
+反例（不合格）：
+
+> 你是后端，请先读 `context/plan` 了解计划，再自行探索项目实现这个功能，完成后自测。
+
+正例（合格）：
+
+> 改 `src/foo.mjs:120-168` 的 `parseOptions`。现状：它在 `:137` 用 `if (raw)` 判空，`"0"` 被当作真值。已定方案：改为显式 `raw !== undefined && raw !== null`，不要改变 `:150` 的错误码。相关源码见下：……
+> 夹具：`tests/fixtures/options.json` 增加 `{ "raw": "0", "expected": 0 }`，运行 `node tests/foo.mjs`，预期 3 项通过。
+> 验收：`node tests/foo.mjs` 全绿；空串仍保持原行为；改动只限 `src/foo.mjs` 与上述夹具。不要做整仓架构调研。
+
+### 3) 然后才是：建团 → 共享上下文 → 并行派发
+
+调研与设计完成后定成员数与能力域（见「拆任务与并发」）。顺序：
+`dsh_team_create` → `dsh_team_memory_write`（公共技术上下文）→ `dsh_team_spawn`
+（成员 prompt 写明职责边界与回报方式，可把关键约束直接内联；不要只让成员读 memory）→ `dsh_team_task`
+（详细实施简报内联源码/夹具/改法 + 明确 `acceptance`，可并行派发）。成员只读自己要改的源码确认细节，
+不重复已有架构调查。
 
 ## 0. 权限：给每个成员分配 permissionPreset
 
@@ -164,28 +228,45 @@ requestId=req-...
 
 ## 1. 最小配方（照抄改字段）
 
-**前提**：已完成上一节的澄清与调研，顺序不能省。
+**前提**：已完成上一节的澄清、集中探索与技术设计，顺序不能省。
 
 ```text
 dsh_team_create({ name: "writer-team", workspace: "C:\\abs\\workdir", permissionPreset: "workspace-write", agentPreset: "standard" })
   → 返回 { team, panel }；记住 id = result.team.id（如 team_mvt5atfv1b4fe），后续每次调用都要带
 
+dsh_team_memory_write({ teamId: result.team.id, scope: "team", key: "context/architecture",
+  kind: "fact", visibility: "team",
+  value: "架构、调用链、关键源码位置(文件:行号)、已定技术方案、约束与验收条件" })
+  → Lead 在派发前把公共技术上下文写入团队共享空间
+
 dsh_team_spawn({ teamId: result.team.id, name: "writer", prompt:
-  "你是 writer-team 的成员。工作目录 <workspace>。\n" +
-  "职责：按 Lead 派的任务写文件；完成后必须调用 dsh_team_report_task({teamId, taskId, status, summary})。\n" +
+  "你是 writer-team 的成员，负责 <明确模块>。工作目录 <workspace>。\n" +
+  "任务简报会直接给出你要改的文件位置、关键源码、测试夹具、具体改法与验收条件；\n" +
+  "动手前阅读你要修改的源码确认细节，严格按简报里已确定的技术方案实现并自测，\n" +
+  "不要先读共享摘要/计划才开始，也不要重复整仓架构调研。\n" +
+  "完成后必须调用 dsh_team_report_task({teamId, taskId, status, summary})。\n" +
   "不要新建团队，不要调用 dsh_team_create。" })
   → 返回 { member, permissionPreset, agentPreset, permissionPresetApplied }；记住 memberId = result.member.id
 
 dsh_team_spawn({ teamId, name: "reviewer", prompt: "...同上，职责改成审阅..." })
 
 dsh_team_task({ teamId, subject: "写 README 的安装章节",
-            acceptance: "README.md 里有 ## 安装 小节，命令块可复制执行",
+            plan: [
+              { step: "S1", phase: "read", target: "README.md:1-40", action: "阅读自己要改的源码并核对简报内联的方案；不得重做架构调研" },
+              { step: "S2", phase: "write", target: "README.md", action: "只改安装章节：<内联关键源码摘录、夹具路径与具体改法>" },
+              { step: "S3", phase: "verify", action: "运行 <验收命令>，把结果写进 summary" }
+            ],
+            acceptance: "README.md 里有 ## 安装 小节；命令块可复制执行；`<验收命令>` 输出 <预期结果>",
             assignee: memberId })   // 可省；省了由调度器挑 idle 成员
   → 任务立即派给 idle 成员，简报投进它信箱；返回 { task, dispatched }
 ```
 
+memory 中写入的公共上下文仅作可选参考/留档；上面每个人收到的 `plan`/`acceptance` 本身必须已经包含
+关键源码、测试夹具、具体改法与验收条件，不能靠「去读 `context/*`」补足。
+
 成员自己会：调工具干活 → `dsh_team_report_task` → 任务 `done` → 依赖解锁 → 下一波 `dsh_team_task` 自动派发。
 **派发成功这一回合就可以结束**，不要轮询、不要守着：成员回报后调度自动推进，需要时 Host 会把 Lead 会话拉起。
+成员报 `done` 后，Lead 还要审查实际 diff、做跨端集成验收；不通过就按具体问题精准返工，通过后才算收尾。
 
 ## 1.5 按任务难度分配模型
 
@@ -220,7 +301,7 @@ dsh_team_spawn({ teamId, name:"architect", prompt:"...", agentProvider:"deepseek
 
 其他常用参数：`dsh_team_spawn({agentProvider, model, reasoningEffort, permissionPreset, agentPreset, contextMode})`；
 `dsh_team_task({dispatch:false})` 只建不派；`deps:[{from: taskId}]` 声明上游；
-`dsh_team_send({teamId, to: "writer"|"*"|"lead", message, interrupt?})` 给成员递话；成员正在跑时默认先打断当前回合再投递（`interrupt:false` 则不打断、等下个 step 边界：消息不会丢，但只能保证“读到”，不保证当前回合改道）；**它是改道工具、不是催进度的工具**：成员在跑时不要用它问「到哪了 / 还要多久」或重发简报（见开头「Lead 的边界」）；它只回执投递状态、不回成员答复——不要用 `sleep`/`Start-Sleep`/延迟脚本或轮询等回复，答复会作为后续回合的新消息异步到达；
+`dsh_team_send({teamId, to: "writer"|"*"|"lead", message, interrupt?})` 给成员递话；成员正在跑时默认先打断当前回合再投递（`interrupt:false` 则不打断、等下个 step 边界：消息不会丢，但只能保证“读到”，不保证当前回合改道）；**它是改道工具、不是催进度的工具**：成员在跑时不要用它问「到哪了 / 还要多久」或重发简报（见开头「Lead 的职责与边界」）；它只回执投递状态、不回成员答复——不要用 `sleep`/`Start-Sleep`/延迟脚本或轮询等回复，答复会作为后续回合的新消息异步到达；
 `dsh_team_approve({teamId, requestId, decision:"allow"|"deny", reason})` 决定成员审批。
 `dsh_team_control({action, memberId, taskId})`：`interrupt` 停成员并把在途任务转 `paused`（不计重试）；
 `resume` 解冻；`assign` 把任务交给 idle 成员；`abort` 永久作废任务（`aborted`，不重试）。
@@ -237,8 +318,8 @@ dsh_team_spawn({ teamId, name:"architect", prompt:"...", agentProvider:"deepseek
 - 成员按能力域分配，不按需求条目数量：同一模块/相邻改动、或一个成员能顺手做完的多个功能，
   合并给同一个成员（多个 `dsh_team_task` 可以同一个 `assignee`）；成员数取能完成工作的最小值，
   不要一条需求一个人。
-- 失败重试 `maxAttempts`（默认 3）+ `failurePolicy`(`continue`/`abort`)。Lead 只在汇报时读一眼 `dsh_team_status`，
-  不替成员复核产物（见开头「Lead 的边界」）。
+- 失败重试 `maxAttempts`（默认 3）+ `failurePolicy`(`continue`/`abort`)。Lead 在派发/汇报/审查时读 `dsh_team_status`；
+  成员报 `done` 后由 Lead 审查实际 diff 并做跨端集成验收（见开头「Lead 的职责与边界」）。
 
 ### 3.1 新任务 ≠ 当前团队的新 DAG 节点
 
@@ -271,11 +352,13 @@ dsh_team_spawn({ teamId, name:"architect", prompt:"...", agentProvider:"deepseek
 | 成员还在跑，Lead 反复 `dsh_team_send` 催「到哪了」/重发简报 | 默认会打断成员当前回合，催一次丢一次中间成果，并把它逼成提前交卷 | 挂起等 `dsh_team_report_task`；只有方向错了 / `blocked` / 报错才发一次，改道优先 `interrupt:false` |
 | `dsh_team_task` 建完没人接 | 成员全 busy/queued，或 `assignee` 用了 name | 省略 `assignee` 让调度器挑，或 `dsh_team_status` 看谁 idle |
 | 用户一句话需求就 `dsh_team_create` 派活 | 没澄清范围/验收、没看代码，简报只能靠猜，成员干完才发现方向错 | 先按 grilling 问一轮（每题带推荐答案），再读 `AGENTS.md` + 相关代码，最后才建团 |
-| 简报只写「实现 X」，没有文件与现状 | 成员重头找、理解偏、返工；Lead 还得再解释一遍 | 调研结论写进 `plan`：目标文件、现有实现、约束、验收命令 |
+| 简报只给模糊身份/「先自己探索项目」或只写「实现 X」 | 成员重复整仓架构调研、理解偏、返工；Lead 还得再解释一遍 | 先由 Lead 探索并整理架构、调用链、关键源码位置、测试夹具与已定改法；简报必须**直接内联**这些内容 + 明确验收条件，不能只指向共享记忆 |
+| 简报只写「先读 `context/plan`/共享摘要」或让成员重读计划 | 成员是全新上下文，仍不知道关键源码、夹具与具体改法，只能重新检索，导致重复劳动/偏离 | 把关键源码摘录、夹具路径与内容、具体改法和验收命令直接内联进 `plan`/`acceptance`；memory key 仅作可选参考，禁止作为开工前置 |
 | Lead 上下文快满了还硬读整个仓库 | 越读越糊，简报没写完就爆上下文 | 派 1~3 个只读 explore subagent（fresh context）并行查，只收「路径+行号+结论+风险」 |
-| 任务 `done` 但产物不对 | 成员看不到 Lead 的对话 | 简报自包含：目标文件、验收标准、不要假设它读过本对话；产物好坏交给用户判定，Lead 不自己返工复核 |
-| Lead 又去读 diff / 复跑 lint、测试「确认没问题」 | 做了二次验收，把用户的活抢了，还白烧一轮上下文 | 停手：只向用户转告改了什么、产物在哪、怎么验 |
-| Lead 顺手自己改一个小地方 | 与成员并发写同一文件，改动互相覆盖 | 一律走 `dsh_team_task` 派给成员；只有用户明确说「你直接改」才自己动手 |
+| 任务 `done` 但产物不对/漏改/回归 | 成员看不到 Lead 的对话，或简报缺少源码/夹具/具体改法/验收条件 | 简报自包含：目标文件、内联源码与夹具、已定改法、明确验收标准；成员 done 后 Lead 审查实际 diff 并跨端验收，不通过就精准返工 |
+| Lead 不做审查验收或直接接受成员 done | `done` 只是成员自报，可能漏改、偏离方案或跨端不一致 | 成员报 done 后 Lead 必须读实际 diff、跑相关测试/构建做集成验收；发现问题按文件/现象/期望/复验方式精准返工，通过后才收尾 |
+| 成员重复做整仓架构探索 | 简报只给身份没给资料，或只丢了一个 memory key | Lead 集中探索后把架构、调用链、源码摘录、夹具、改法与验收直接内联进每名成员的简报，成员只读自己负责的源码确认细节 |
+| Lead 顺手自己改实现代码 | 与成员并发写同一文件，改动互相覆盖；用户明确要求除外 | 一律走 `dsh_team_task` 派给成员；只有用户明确说「你直接改」才自己动手 |
 | `dsh_team_spawn` 报「模型路由未启用」 | 指定的 provider/model 没在面板启用 | `dsh_team_models` 看可用项；让用户在面板「模型路由」页启用 |
 | `deps` 报 `E_BAD_REQUEST`：`"m_xxx" 是成员「alice」的 id` | `deps.from` 填了成员 id | 用 `dsh_team_task` 返回的 `task_…` 作为 `from` |
 | 成员会话「failed before it finished」/ 回合报错 | provider 路由挂了 | 插件的派发监视会在 `agentStartTimeoutMs`（默认 120s）无活动后把任务交回重试；换模型重派 `dsh_team_control({action:"assign"})`，或 `dsh_team_spawn` 换一个成员 |
@@ -291,7 +374,8 @@ dsh_team_spawn({ teamId, name:"architect", prompt:"...", agentProvider:"deepseek
   （`dependsOn`/`ready`/`blockers`），比拉整张 `dsh_team_status` 更省上下文。
 - DSH 里看：对话右上角「团队成员」条（点 chip → 右侧栏内嵌该成员对话）；侧车面板 `http://127.0.0.1:4317/panel`
   （Trace 瀑布 / DAG / 模型路由 / 消息回执）。
-- 收工顺序：成员全部 `done` → **Lead 提一个精简 commit**（`git add` 本批任务涉及的文件，message 一行
-  说明做了什么）→ `dsh_team_report({teamId})` 导出 Markdown（成员、DAG、审批、审计含 before/after 哈希）给用户。
-- 验收归用户：把「产物路径 + 最短验收步骤」写给用户就结束，**不要再自己去跑一遍确认**；
-  用户说有问题时，再把反馈拆成新的 `dsh_team_task` 派回去。
+- 收工顺序：成员全部 `done` → **Lead 审查实际 diff 并做跨端集成验收**（跑相关测试/构建/接口核验，
+  不通过则精准返工）→ **Lead 提一个精简 commit**（`git add` 本批任务涉及的文件，message 一行说明做了什么）
+  → `dsh_team_report({teamId})` 导出 Markdown（成员、DAG、审批、审计含 before/after 哈希）给用户。
+- 最终验收归 Lead：确认实现符合已定技术方案、验收条件全部满足、跨端一致后才向用户汇报；
+  给用户时写清产物路径与最短复验步骤。用户没要求时不要发 `/ego-browser`、不要自己开浏览器验收（见 `AGENTS.md`）。
